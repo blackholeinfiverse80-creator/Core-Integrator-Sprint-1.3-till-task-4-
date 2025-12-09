@@ -3,6 +3,7 @@ import json
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from pathlib import Path
+import threading
 
 class ContextMemory:
     """SQLite-based context memory for storing user interactions"""
@@ -11,11 +12,15 @@ class ContextMemory:
         self.db_path = db_path
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(exist_ok=True)
+        self._lock = threading.Lock()
         self._init_db()
     
     def _init_db(self):
         """Initialize the database with required tables"""
-        with sqlite3.connect(self.db_path) as conn:
+        # Enable WAL mode and set a busy timeout to improve concurrency
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
             # Create table with module column
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS interactions (
@@ -67,46 +72,55 @@ class ContextMemory:
         """Store a request-response interaction"""
         timestamp = datetime.now().isoformat()
         module = request_data.get("module", "unknown")
-        
-        with sqlite3.connect(self.db_path) as conn:
-            # Ensure table exists (needed for in-memory databases)
-            self._ensure_table_exists(conn)
-            
-            # Use transaction for atomic operations
-            conn.execute("BEGIN TRANSACTION")
-            try:
-                conn.execute("""
-                    INSERT INTO interactions (user_id, module, timestamp, request_data, response_data)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (user_id, module, timestamp, json.dumps(request_data), json.dumps(response_data)))
-                
-                # Keep only last 5 entries per user per module
-                conn.execute("""
-                    DELETE FROM interactions 
-                    WHERE user_id = ? AND module = ? AND id NOT IN (
-                        SELECT id FROM interactions 
-                        WHERE user_id = ? AND module = ? 
-                        ORDER BY timestamp DESC 
-                        LIMIT 5
+
+        # Use a lock to provide concurrency safety for writes from multiple threads/processes
+        with self._lock:
+            with sqlite3.connect(self.db_path, timeout=30) as conn:
+                self._ensure_table_exists(conn)
+                cursor = conn.cursor()
+                try:
+                    cursor.execute("BEGIN IMMEDIATE TRANSACTION")
+                    cursor.execute(
+                        """
+                        INSERT INTO interactions (user_id, module, timestamp, request_data, response_data)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (user_id, module, timestamp, json.dumps(request_data), json.dumps(response_data))
                     )
-                """, (user_id, module, user_id, module))
-                
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
+
+                    # Deterministic retention: keep newest by timestamp, then id
+                    cursor.execute(
+                        """
+                        DELETE FROM interactions
+                        WHERE id IN (
+                            SELECT id FROM interactions
+                            WHERE user_id = ? AND module = ?
+                            ORDER BY timestamp DESC, id DESC
+                            LIMIT -1 OFFSET 5
+                        )
+                        """,
+                        (user_id, module)
+                    )
+
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
     
     def get_user_history(self, user_id: str) -> List[Dict[str, Any]]:
         """Get full interaction history for a user"""
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
             self._ensure_table_exists(conn)
-            cursor = conn.execute("""
+            cursor = conn.execute(
+                """
                 SELECT module, timestamp, request_data, response_data
                 FROM interactions
                 WHERE user_id = ?
-                ORDER BY timestamp DESC
-            """, (user_id,))
-            
+                ORDER BY timestamp DESC, id DESC
+            """,
+                (user_id,)
+            )
+
             return [
                 {
                     "module": row[0],
@@ -119,16 +133,19 @@ class ContextMemory:
     
     def get_context(self, user_id: str, limit: int = 3) -> List[Dict[str, Any]]:
         """Get recent context (last N interactions) for a user"""
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
             self._ensure_table_exists(conn)
-            cursor = conn.execute("""
+            cursor = conn.execute(
+                """
                 SELECT module, timestamp, request_data, response_data
                 FROM interactions
                 WHERE user_id = ?
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
                 LIMIT ?
-            """, (user_id, limit))
-            
+            """,
+                (user_id, limit)
+            )
+
             return [
                 {
                     "module": row[0],

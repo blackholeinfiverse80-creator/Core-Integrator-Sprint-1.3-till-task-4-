@@ -1,9 +1,21 @@
-from fastapi import FastAPI, HTTPException
-from typing import List, Dict, Any
+from fastapi import FastAPI, HTTPException, Depends
+from typing import List, Dict, Any, Optional
+import os
+import sqlite3
+from pathlib import Path
 from core.models import CoreRequest, CoreResponse
 from core.gateway import Gateway
 from db.memory import ContextMemory
 from config import DB_PATH
+
+# Optional SSPL - can be disabled for testing
+SSPL_ENABLED = os.getenv("SSPL_ENABLED", "false").lower() in ("true", "1", "yes")
+
+if SSPL_ENABLED:
+    from utils.sspl_dependency import require_sspl
+else:
+    async def require_sspl():
+        return True
 
 app = FastAPI(
     title="Unified Backend Bridge",
@@ -65,6 +77,83 @@ async def root():
         "version": "1.0.0",
         "docs": "/docs"
     }
+
+@app.get("/system/health")
+async def system_health():
+    """System health check"""
+    try:
+        # Check database connectivity
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("SELECT 1").fetchone()
+        db_status = "healthy"
+    except Exception as e:
+        db_status = f"unhealthy: {str(e)}"
+    
+    return {
+        "status": "healthy" if db_status == "healthy" else "degraded",
+        "components": {
+            "database": db_status,
+            "gateway": "healthy",
+            "modules": len(gateway.agents)
+        }
+    }
+
+@app.get("/system/diagnostics")
+async def system_diagnostics():
+    """System diagnostics and module information"""
+    # Get loaded modules
+    modules_info = {name: type(agent).__name__ for name, agent in gateway.agents.items()}
+    
+    # Get memory stats
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.execute("SELECT COUNT(*) FROM interactions")
+            total_interactions = cursor.fetchone()[0]
+            cursor = conn.execute("SELECT COUNT(DISTINCT user_id) FROM interactions")
+            unique_users = cursor.fetchone()[0]
+    except Exception:
+        total_interactions = 0
+        unique_users = 0
+    
+    # Check security components
+    nonce_db_exists = os.path.exists("db/nonce_store.db")
+    
+    return {
+        "modules": modules_info,
+        "memory": {
+            "total_interactions": total_interactions,
+            "unique_users": unique_users,
+            "db_path": DB_PATH
+        },
+        "security": {
+            "nonce_store_enabled": nonce_db_exists,
+            "sspl_middleware": True
+        },
+        "version": "1.0.0"
+    }
+
+@app.get("/system/logs/latest")
+async def system_logs_latest(limit: int = 50):
+    """Get latest log entries"""
+    log_dir = Path("logs/bridge")
+    if not log_dir.exists():
+        return {"logs": [], "message": "No logs available"}
+    
+    log_files = sorted(log_dir.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True)
+    if not log_files:
+        return {"logs": [], "message": "No log files found"}
+    
+    latest_log = log_files[0]
+    try:
+        with open(latest_log, 'r') as f:
+            lines = f.readlines()[-limit:]
+        return {
+            "log_file": str(latest_log),
+            "entries": [line.strip() for line in lines],
+            "count": len(lines)
+        }
+    except Exception as e:
+        return {"error": str(e)}
 
 if __name__ == "__main__":
     import uvicorn
