@@ -4,6 +4,13 @@ from db.memory import ContextMemory
 from utils.noopur_client import NoopurClient
 from config import INTEGRATOR_USE_NOOPUR
 
+try:
+    from db.mongodb_adapter import MongoDBAdapter
+    MONGODB_AVAILABLE = True
+except ImportError:
+    MongoDBAdapter = None
+    MONGODB_AVAILABLE = False
+
 
 class MemoryAdapter(ABC):
     @abstractmethod

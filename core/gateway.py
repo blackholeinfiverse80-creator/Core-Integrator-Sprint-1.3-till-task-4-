@@ -5,9 +5,12 @@ from agents.creator import CreatorAgent
 from modules.base import BaseModule
 from core.module_loader import load_modules
 from db.memory import ContextMemory
-from db.memory_adapter import SQLiteAdapter, RemoteNoopurAdapter
+from db.memory_adapter import SQLiteAdapter, RemoteNoopurAdapter, MONGODB_AVAILABLE
 from utils.logger import setup_logger
-from config import DB_PATH, INTEGRATOR_USE_NOOPUR
+from config import DB_PATH, INTEGRATOR_USE_NOOPUR, USE_MONGODB, MONGODB_CONNECTION_STRING, MONGODB_DATABASE_NAME
+
+if MONGODB_AVAILABLE:
+    from db.mongodb_adapter import MongoDBAdapter
 from creator_routing import CreatorRouter
 import json
 import os
@@ -32,8 +35,15 @@ class Gateway:
             for e in errors:
                 self.logger = setup_logger(__name__)
                 self.logger.warning(f"Module loader issue: {e}")
-        # Memory adapter: default to local SQLite implementation
-        if INTEGRATOR_USE_NOOPUR:
+        # Memory adapter: MongoDB > Noopur > SQLite (priority order with fallback)
+        if USE_MONGODB and MONGODB_AVAILABLE:
+            try:
+                self.memory = MongoDBAdapter(MONGODB_CONNECTION_STRING, MONGODB_DATABASE_NAME)
+                self.logger.info("Using MongoDB adapter")
+            except Exception as e:
+                self.logger.warning(f"MongoDB connection failed, falling back to SQLite: {e}")
+                self.memory = SQLiteAdapter(DB_PATH)
+        elif INTEGRATOR_USE_NOOPUR:
             self.memory = RemoteNoopurAdapter()
         else:
             self.memory = SQLiteAdapter(DB_PATH)

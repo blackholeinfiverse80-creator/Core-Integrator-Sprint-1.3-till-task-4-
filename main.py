@@ -28,7 +28,7 @@ gateway = Gateway()
 memory = ContextMemory(DB_PATH)
 
 @app.post("/core", response_model=CoreResponse)
-async def core_endpoint(request: CoreRequest) -> CoreResponse:
+async def core_endpoint(request: CoreRequest, _sspl=Depends(require_sspl)) -> CoreResponse:
     """Main gateway endpoint for processing agent requests"""
     try:
         response = gateway.process_request(
